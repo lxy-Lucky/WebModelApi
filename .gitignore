@@ -3,6 +3,7 @@
 /dist
 /data
 /logs
+/scripts
 *.log
 .DS_Store
 sse_dump.txt

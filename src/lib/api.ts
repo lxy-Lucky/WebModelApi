@@ -2,7 +2,7 @@
  * 数据面 / 控制面 HTTP 客户端。
  *
  * base URL 分两种情况：
- *  - dev：vite 把 `/admin`、`/v1` 代理到 127.0.0.1:5005，用相对路径即可
+ *  - dev：vite 把 `/admin`、`/v1` 代理到 127.0.0.1:3897，用相对路径即可
  *  - release：内嵌前端跑在 `http://tauri.localhost`，相对路径会打到 Tauri 自己的
  *    资源服务器而不是数据面，必须换成绝对地址（由 `server_info` 命令给出）
  */
@@ -30,7 +30,7 @@ async function resolveBase(): Promise<string> {
       /* 落到默认值 */
     }
   }
-  cachedBase = "http://127.0.0.1:5005";
+  cachedBase = "http://127.0.0.1:3897";
   return cachedBase;
 }
 

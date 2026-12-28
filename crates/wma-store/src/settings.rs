@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::Result;
 
 /// 设置以 JSON 值存在 SQLite（对应技术栈里的「JSON：IPC/API」）。
-/// 人写的那部分在 config.toml，这里只放运行时可改的。
+/// 自定义的那部分在 config.toml，这里只放运行时可改的。
 pub struct SettingsRepo<'a> {
     conn: &'a Connection,
 }

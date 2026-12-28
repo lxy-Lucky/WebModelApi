@@ -14,7 +14,7 @@
 | 数据面 | Axum |
 | 桌面 | Tauri 2 + React/TS（Tailwind CSS + shadcn 风格组件 + Glass UI + Lucide React + Motion + Zustand） |
 | 存储 | SQLite（rusqlite，WAL） |
-| 配置 | TOML（人写）+ JSON（IPC/API） |
+| 配置 | TOML（自定义）+ JSON（IPC/API） |
 | 日志 | tracing + 滚动文件，带 trace_id |
 
 ## 文档
@@ -22,11 +22,19 @@
 - **[docs/使用说明.md](docs/使用说明.md)** —— 安装、托盘、四个页面、两种调用方式、常见问题
 - **[docs/API.md](docs/API.md)** —— 全部暴露接口的参考（给接入方 / 二次开发者）
 
+## 实现来源
+
+- **上游协议**：依据 ChatGPT 官方 sentinel SDK —— `/backend-api/sentinel/sdk.js`
+  会加载 `/sentinel/<version>/sdk.js`，本项目的 Proof-of-Work 与 Turnstile 求解
+  是解出该 SDK 的字符串表后按其语义独立实现的；消息结构与 SSE 语义则来自
+  本仓库 `docs/` 下的抓包记录。
+- **架构与业务代码**：Rust workspace + Axum + Tauri + React，自研。
+
 ## 目录结构
 
 ```
 WebModelApi/
-├── config.toml              人写配置
+├── config.toml              自定义配置
 ├── crates/
 │   ├── wma-core/            上游协议：PoW、Turnstile、sentinel、prepare/conduit、SSE 解析、消息转换
 │   ├── wma-store/           rusqlite：账号池、请求日志、设置
@@ -68,7 +76,7 @@ npm run build        # 前端 tsc + vite
 ## 接入
 
 ```bash
-curl http://127.0.0.1:5005/v1/chat/completions \
+curl http://127.0.0.1:3897/v1/chat/completions \
   -H "Authorization: Bearer <AccessToken>" \
   -H "Content-Type: application/json" \
   -d '{"model":"auto","stream":true,
@@ -95,7 +103,7 @@ curl http://127.0.0.1:5005/v1/chat/completions \
 下一轮把它们原样传回来即可（流式则在 chunk 上）：
 
 ```bash
-curl http://127.0.0.1:5005/v1/chat/completions \
+curl http://127.0.0.1:3897/v1/chat/completions \
   -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
   -d '{"model":"auto",
        "conversation_id":"6b316ff1-…",
@@ -157,37 +165,4 @@ URL 指向本服务的 `GET /v1/images/{token}`，首次访问时服务端才用
 | `limits.min_interval_secs` | 账号两次请求最小间隔 |
 | `limits.cooldown_*` | 连续失败后冷却 |
 | `server.admin_key` | 控制面密钥，留空则依赖只监听本机 |
-
-## 上游协议要点（实测于 2026-12-27）
-
-1. **sentinel token 一次性**：每轮对话前都要重新跑
-   `sentinel/chat-requirements/prepare` → PoW/Turnstile → `finalize`。
-   复用会得到 `403 Unusual activity`，必须识别成「重取 sentinel」而不是风控冷却。
-2. **两段式**：`f/conversation/prepare` 换 `conduit_token`（**60 秒有效**），
-   紧接着 `f/conversation` 发正式请求。
-3. **SSE 是 JSON Patch 流**：`event: delta_encoding` / `event: delta`，
-   文本既可能整段出现在 `message.content.parts[0]`，也可能走
-   `/message/content/parts/0` 的 `append`，两条路径都要支持。
-4. **必须过滤隐藏 system 消息**（`is_visually_hidden_from_conversation: true`）。
-5. 模型 slug 已整代换到 `gpt-6` / `gpt-5.6-*` / `auto` / `research` 系。
-
-## 已知边界
-
-- 上游协议会持续变化，`models.map` 与 `wma-core` 需要跟着更新
-- `usage` 的 token 数是估算值（CJK 按 1 token、其余按 4 字符），非官方词表
-- 有账号风控风险，`limits` 只是最小保护
-- 画图要求 `history_disabled: false`，会把该轮写进账号的上游历史
-- 图片令牌 6 小时过期，markdown 里的图片 URL 不能长期缓存
-
-## 自测
-
-```powershell
-cargo test                     # 13 个单测
-python scripts/e2e.py --token-file <你的 token 文件>
-```
-
-`e2e.py` 覆盖：首轮建会话 → 续聊（带 parent）→ 续聊（只带 conversation_id）
-→ 画图并回取图片，四项逐项打 PASS/FAIL。
-
-排查上游协议时设 `WMA_SSE_DUMP=<path>`，会把原始 SSE 帧逐行落盘。
 

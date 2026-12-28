@@ -1,4 +1,4 @@
-//! 配置定义。人写的那部分是 TOML（config.toml），这里只负责类型与加载。
+//! 配置定义。自定义那部分是 TOML（config.toml），这里只负责类型与加载。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ pub struct ServerConfig {
 }
 
 fn default_bind() -> String {
-    "127.0.0.1:5005".into()
+    "127.0.0.1:3897".into()
 }
 fn default_origins() -> Vec<String> {
     vec!["*".into()]

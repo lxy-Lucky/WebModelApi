@@ -2,7 +2,7 @@
 
 服务启动后暴露的全部接口。给接入方 / 二次开发者看。
 
-> 默认监听 `127.0.0.1:5005`（见 `config.toml` 的 `[server] bind`）。
+> 默认监听 `127.0.0.1:3897`（见 `config.toml` 的 `[server] bind`）。
 > 若设置了 `api_prefix`，所有路径都要加前缀，例如 `/mykey/v1/chat/completions`。
 
 ---

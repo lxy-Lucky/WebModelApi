@@ -1,7 +1,12 @@
-//! OpenAI `messages[]` -> 网页版上游消息结构的转换。
+//! OpenAI `messages[]` → 网页版上游消息结构的转换。
 //!
-//! 支持纯文本与 `image_url`（URL 或 base64），图片走官网文件上传三步：
-//! `POST /backend-api/files` -> PUT 上传 -> `POST /backend-api/files/{id}/uploaded`。
+//! 协议依据是本仓库 `docs/` 里的上游抓包记录（2026-11 / 2026-12），
+//!
+//! - 纯文本 → `content_type: "text"`，`parts: ["..."]`
+//! - 带图 → `content_type: "multimodal_text"`，
+//!   **图片指针在前、文本在最后**，MIME 放在 `metadata.attachments[]`（不在 part 上）
+//! - 用户上传图的指针是 `sediment://` 或 `file-service://`，两者都出现过
+//! - 文件上传三步：申请 URL → PUT 到对象存储 → 确认
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -12,126 +17,135 @@ use uuid::Uuid;
 use crate::client::ChatClient;
 use crate::error::{CoreError, Result};
 
-/// 上传后的文件元数据。
-struct Uploaded {
-    file_id: String,
+/// 一次上传成功的文件引用。
+struct FileRef {
+    id: String,
     size: usize,
-    mime_type: String,
+    mime: String,
     width: Option<u32>,
     height: Option<u32>,
 }
 
+/// 把 OpenAI 消息数组翻成上游消息数组。
 pub struct Converter<'a> {
     client: &'a ChatClient,
-    token: String,
+    credential: String,
     account_id: Option<String>,
 }
 
 impl<'a> Converter<'a> {
-    pub fn new(client: &'a ChatClient, token: &str, account_id: Option<String>) -> Self {
+    pub fn new(client: &'a ChatClient, credential: &str, account_id: Option<String>) -> Self {
         Self {
             client,
-            token: token.to_string(),
+            credential: credential.to_string(),
             account_id,
         }
     }
 
-    /// 把 OpenAI 消息数组转成上游消息数组。
     pub async fn convert(&self, messages: &[Value]) -> Result<Vec<Value>> {
         let mut out = Vec::with_capacity(messages.len());
         for m in messages {
-            out.push(self.convert_one(m).await?);
+            out.push(self.render(m).await?);
         }
         Ok(out)
     }
 
-    async fn convert_one(&self, m: &Value) -> Result<Value> {
-        let role = m
+    // ------------------------------------------------------------- 单条消息
+
+    async fn render(&self, msg: &Value) -> Result<Value> {
+        let role = msg
             .get("role")
             .and_then(|r| r.as_str())
             .unwrap_or("user")
             .to_string();
-        let content = m.get("content");
 
-        // 纯字符串
-        if let Some(Value::String(s)) = content {
-            return Ok(upstream_message(&role, json!([s]), json!({}), None));
-        }
+        match msg.get("content") {
+            // 纯字符串
+            Some(Value::String(text)) => Ok(assemble(&role, vec![json!(text)], Value::Object(Default::default()))),
 
-        // 数组形式（多模态）
-        if let Some(Value::Array(items)) = content {
-            let mut parts: Vec<Value> = Vec::new();
-            let mut attachments: Vec<Value> = Vec::new();
-
-            for item in items {
-                match item.get("type").and_then(|t| t.as_str()) {
-                    Some("text") => {
-                        if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-                            parts.push(json!(t));
-                        }
-                    }
-                    Some("image_url") => {
-                        let url = item
-                            .pointer("/image_url/url")
-                            .and_then(|u| u.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        if url.is_empty() {
-                            continue;
-                        }
-                        let (bytes, mime) = fetch_image(&url).await?;
-                        let up = self.upload(&bytes, &mime).await?;
-                        parts.push(json!({
-                            "content_type": "image_asset_pointer",
-                            "asset_pointer": format!("file-service://{}", up.file_id),
-                            "size_bytes": up.size,
-                            "width": up.width,
-                            "height": up.height,
-                        }));
-                        attachments.push(json!({
-                            "id": up.file_id,
-                            "size": up.size,
-                            "name": format!("{}.bin", Uuid::new_v4()),
-                            "mime_type": up.mime_type,
-                            "width": up.width,
-                            "height": up.height,
-                        }));
-                    }
-                    _ => {}
+            // 数组：可能含 text / image_url
+            Some(Value::Array(items)) => {
+                let (parts, attachments) = self.expand(items).await?;
+                if attachments.is_empty() {
+                    // 没图就退化成纯文本，省得上游收一个空 attachments
+                    let text = parts
+                        .iter()
+                        .filter_map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(assemble(&role, vec![json!(text)], Value::Object(Default::default())))
+                } else {
+                    let meta = json!({ "attachments": attachments });
+                    Ok(assemble(&role, parts, meta))
                 }
             }
 
-            if attachments.is_empty() {
-                // 没有图片，退化成纯文本
-                let text = parts
-                    .iter()
-                    .filter_map(|p| p.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Ok(upstream_message(&role, json!([text]), json!({}), None));
-            }
-
-            let meta = json!({ "attachments": attachments });
-            return Ok(upstream_message(&role, Value::Array(parts), meta, None));
+            // content 缺失（占位消息）
+            _ => Ok(assemble(&role, vec![json!("")], Value::Object(Default::default()))),
         }
-
-        // content 缺失（例如只有 role 的占位消息）
-        Ok(upstream_message(&role, json!([""]), json!({}), None))
     }
 
-    async fn upload(&self, bytes: &[u8], mime: &str) -> Result<Uploaded> {
-        let base = self.client.base_url();
-        let headers = self.client.raw_headers(&self.token, self.account_id.as_deref());
+    /// 把一段 OpenAI content 数组摊成 (parts, attachments)。
+    async fn expand(&self, items: &[Value]) -> Result<(Vec<Value>, Vec<Value>)> {
+        let mut parts: Vec<Value> = Vec::new();
+        let mut attachments: Vec<Value> = Vec::new();
 
-        // ① 申请上传
-        let url = format!("{base}/backend-api/files");
-        let mut req = self.client.http().post(&url);
-        for (k, v) in &headers {
-            req = req.header(k.as_str(), v.as_str());
+        for item in items {
+            match item.get("type").and_then(|t| t.as_str()) {
+                Some("text") => {
+                    if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                        parts.push(json!(t));
+                    }
+                }
+                Some("image_url") => {
+                    let url = item
+                        .pointer("/image_url/url")
+                        .and_then(|u| u.as_str())
+                        .unwrap_or_default();
+                    if url.is_empty() {
+                        continue;
+                    }
+                    let (bytes, mime) = fetch_bytes(url).await?;
+                    let file = self.push(&bytes, &mime).await?;
+
+                    parts.push(json!({
+                        "content_type": "image_asset_pointer",
+                        "asset_pointer": format!("file-service://{}", file.id),
+                        "size_bytes": file.size,
+                        "width": file.width,
+                        "height": file.height,
+                    }));
+                    attachments.push(json!({
+                        "id": file.id,
+                        "size": file.size,
+                        "name": format!("{}.bin", Uuid::new_v4()),
+                        "mime_type": file.mime,
+                        "width": file.width,
+                        "height": file.height,
+                    }));
+                }
+                _ => {}
+            }
         }
-        let resp = req
+        Ok((parts, attachments))
+    }
+
+    // ------------------------------------------------------------- 文件上传
+
+    /// 三步上传：申请 → PUT → 确认。
+    async fn push(&self, bytes: &[u8], mime: &str) -> Result<FileRef> {
+        let base = self.client.base_url();
+        let headers = self.client.raw_headers(&self.credential, self.account_id.as_deref());
+        let http = self.client.http();
+
+        // ① 申请上传凭证
+        let mut grant = http.post(format!("{base}/backend-api/files"));
+        for (k, v) in &headers {
+            grant = grant.header(k.as_str(), v.as_str());
+        }
+        let grant = grant
             .json(&json!({
-                "file_name": format!("{}.{}", Uuid::new_v4(), ext_of(mime)),
+                "file_name": format!("{}.{}", Uuid::new_v4(), extension_of(mime)),
                 "file_size": bytes.len(),
                 "reset_rate_limits": false,
                 "timezone_offset_min": -480,
@@ -139,29 +153,24 @@ impl<'a> Converter<'a> {
             }))
             .send()
             .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
+        let status = grant.status();
+        let text = grant.text().await?;
         if !status.is_success() {
             return Err(CoreError::from_upstream(status.as_u16(), &text));
         }
         let v: Value = serde_json::from_str(&text)?;
-        let file_id = v
-            .get("file_id")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let id = v.get("file_id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
         let upload_url = v
             .get("upload_url")
             .and_then(|x| x.as_str())
             .unwrap_or_default()
             .to_string();
-        if file_id.is_empty() || upload_url.is_empty() {
-            return Err(CoreError::Msg(format!("file upload not granted: {text}")));
+        if id.is_empty() || upload_url.is_empty() {
+            return Err(CoreError::Msg(format!("upload not granted: {text}")));
         }
 
-        // ② PUT 到 Azure Blob
-        let client = self.client.http();
-        let put = client
+        // ② 直传对象存储
+        let put = http
             .put(&upload_url)
             .header("Content-Type", mime)
             .header("x-ms-blob-type", "BlockBlob")
@@ -176,42 +185,47 @@ impl<'a> Converter<'a> {
             });
         }
 
-        // ③ 确认
-        let url = format!("{base}/backend-api/files/{file_id}/uploaded");
-        let mut req = client.post(&url);
+        // ③ 确认入库
+        let mut ack = http.post(format!("{base}/backend-api/files/{id}/uploaded"));
         for (k, v) in &headers {
-            req = req.header(k.as_str(), v.as_str());
+            ack = ack.header(k.as_str(), v.as_str());
         }
-        let resp = req.json(&json!({})).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
+        let ack = ack.json(&json!({})).send().await?;
+        let status = ack.status();
+        let text = ack.text().await?;
         if !status.is_success() {
             return Err(CoreError::from_upstream(status.as_u16(), &text));
         }
 
+        debug!(file_id = %id, bytes = bytes.len(), "file uploaded");
         let (width, height) = if mime.starts_with("image/") {
-            image_size(bytes)
+            probe_dimensions(bytes)
         } else {
             (None, None)
         };
-
-        debug!(file_id = %file_id, "file uploaded");
-        Ok(Uploaded {
-            file_id,
+        Ok(FileRef {
+            id,
             size: bytes.len(),
-            mime_type: mime.to_string(),
+            mime: mime.to_string(),
             width,
             height,
         })
     }
 }
 
-fn upstream_message(role: &str, parts: Value, metadata: Value, channel: Option<&str>) -> Value {
+// ------------------------------------------------------------- 辅助
+
+/// 拼一条上游消息。`parts` 里只要有一个对象就判成多模态。
+fn assemble(role: &str, parts: Vec<Value>, metadata: Value) -> Value {
+    let multimodal = parts.iter().any(|p| p.is_object());
     json!({
         "id": Uuid::new_v4().to_string(),
         "author": {"metadata": {}, "name": null, "role": role},
-        "channel": channel,
-        "content": {"content_type": "text", "parts": parts},
+        "channel": null,
+        "content": {
+            "content_type": if multimodal { "multimodal_text" } else { "text" },
+            "parts": parts,
+        },
         "create_time": chrono::Utc::now().timestamp_nanos_opt().map(|n| n as f64 / 1e9),
         "end_turn": null,
         "metadata": metadata,
@@ -220,38 +234,15 @@ fn upstream_message(role: &str, parts: Value, metadata: Value, channel: Option<&
         "update_time": null,
         "weight": 1
     })
-    .pipe(|mut v| {
-        // 多模态时把 content_type 换成 multimodal_text
-        if v["content"]["parts"]
-            .as_array()
-            .map(|a| a.iter().any(|p| p.is_object()))
-            .unwrap_or(false)
-        {
-            v["content"]["content_type"] = json!("multimodal_text");
-        }
-        v
-    })
 }
 
-/// 极简 pipe，避免引入额外依赖。
-trait Pipe: Sized {
-    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
-        f(self)
-    }
-}
-impl<T> Pipe for T {}
-
-async fn fetch_image(url: &str) -> Result<(Vec<u8>, String)> {
-    if let Some(b64) = url.strip_prefix("data:") {
-        // data:image/png;base64,xxxx
-        let (head, data) = b64.split_once(',').unwrap_or(("", b64));
-        let mime = head
-            .split(';')
-            .next()
-            .unwrap_or("image/png")
-            .to_string();
+/// 取图片字节：支持 `data:` 内联 base64 和普通 URL。
+async fn fetch_bytes(url: &str) -> Result<(Vec<u8>, String)> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (head, payload) = rest.split_once(',').unwrap_or(("", rest));
+        let mime = head.split(';').next().unwrap_or("image/png").to_string();
         let bytes = B64
-            .decode(data.trim())
+            .decode(payload.trim())
             .map_err(|e| CoreError::Msg(format!("bad base64 image: {e}")))?;
         return Ok((bytes, mime));
     }
@@ -274,11 +265,10 @@ async fn fetch_image(url: &str) -> Result<(Vec<u8>, String)> {
         .next()
         .unwrap_or("image/png")
         .to_string();
-    let bytes = resp.bytes().await?.to_vec();
-    Ok((bytes, mime))
+    Ok((resp.bytes().await?.to_vec(), mime))
 }
 
-fn ext_of(mime: &str) -> &str {
+fn extension_of(mime: &str) -> &'static str {
     match mime {
         "image/png" => "png",
         "image/jpeg" => "jpg",
@@ -288,50 +278,77 @@ fn ext_of(mime: &str) -> &str {
     }
 }
 
-/// 用纯 Rust 读图片宽高（PNG/JPEG/GIF/WebP 头部）。
-fn image_size(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
-    if bytes.len() > 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap_or([0; 4]));
-        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap_or([0; 4]));
-        return (Some(w), Some(h));
-    }
-    if bytes.len() > 4 && &bytes[0..3] == b"\xff\xd8\xff" {
-        let mut i = 2;
-        while i + 9 < bytes.len() {
-            if bytes[i] != 0xff {
-                i += 1;
-                continue;
-            }
-            let marker = bytes[i + 1];
-            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-            // SOF0/1/2
-            if (0xc0..=0xc3).contains(&marker) || (0xc5..=0xc7).contains(&marker) {
-                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-                return (Some(w), Some(h));
-            }
-            i += 2 + len;
+/// 按魔数探测图片尺寸。返回 `(宽, 高)`，认不出来给 `(None, None)`。
+fn probe_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    match magic(bytes) {
+        Some(Fmt::Png) if bytes.len() >= 24 => (
+            Some(u32::from_be_bytes(bytes[16..20].try_into().unwrap_or_default())),
+            Some(u32::from_be_bytes(bytes[20..24].try_into().unwrap_or_default())),
+        ),
+        Some(Fmt::Jpeg) => jpeg_size(bytes),
+        Some(Fmt::Gif) if bytes.len() >= 10 => (
+            Some(u16::from_le_bytes([bytes[6], bytes[7]]) as u32),
+            Some(u16::from_le_bytes([bytes[8], bytes[9]]) as u32),
+        ),
+        Some(Fmt::Webp) => webp_size(bytes),
+        _ => {
+            warn!("unknown image format, dimensions omitted");
+            (None, None)
         }
+    }
+}
+
+enum Fmt {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+}
+
+fn magic(b: &[u8]) -> Option<Fmt> {
+    match b {
+        [0x89, b'P', b'N', b'G', ..] => Some(Fmt::Png),
+        [0xff, 0xd8, 0xff, ..] => Some(Fmt::Jpeg),
+        [b'G', b'I', b'F', b'8', ..] => Some(Fmt::Gif),
+        [b'R', b'I', b'F', b'F', .., b'W', b'E', b'B', b'P'] => Some(Fmt::Webp),
+        _ => None,
+    }
+}
+
+fn jpeg_size(b: &[u8]) -> (Option<u32>, Option<u32>) {
+    let mut i = 2;
+    while i + 9 < b.len() {
+        if b[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        let marker = b[i + 1];
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        // SOF0..SOF3 / SOF5..SOF7 都带尺寸
+        if (0xc0..=0xc3).contains(&marker) || (0xc5..=0xc7).contains(&marker) {
+            return (
+                Some(u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32),
+                Some(u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32),
+            );
+        }
+        i += 2 + len;
+    }
+    (None, None)
+}
+
+fn webp_size(b: &[u8]) -> (Option<u32>, Option<u32>) {
+    if b.len() < 30 {
         return (None, None);
     }
-    if bytes.len() > 10 && &bytes[0..6] == b"GIF89a" || bytes.len() > 6 && &bytes[0..6] == b"GIF87a" {
-        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
-        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-        return (Some(w), Some(h));
-    }
-    if bytes.len() > 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        if &bytes[12..16] == b"VP8 " && bytes.len() >= 30 {
-            let w = u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff;
-            let h = u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff;
-            return (Some(w as u32), Some(h as u32));
+    match &b[12..16] {
+        b"VP8 " => (
+            Some(u16::from_le_bytes([b[26], b[27]]) as u32 & 0x3fff),
+            Some(u16::from_le_bytes([b[28], b[29]]) as u32 & 0x3fff),
+        ),
+        b"VP8L" if b.len() >= 25 => {
+            let bits = u32::from_le_bytes(b[21..25].try_into().unwrap_or_default());
+            (Some((bits & 0x3fff) + 1), Some((bits >> 14 & 0x3fff) + 1))
         }
-        if &bytes[12..16] == b"VP8L" && bytes.len() >= 25 {
-            let bits = u32::from_le_bytes(bytes[21..25].try_into().unwrap_or([0; 4]));
-            let w = (bits & 0x3fff) + 1;
-            let h = ((bits >> 14) & 0x3fff) + 1;
-            return (Some(w), Some(h));
-        }
+        _ => (None, None),
     }
-    warn!("unknown image format, size omitted");
-    (None, None)
 }

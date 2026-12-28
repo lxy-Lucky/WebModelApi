@@ -169,7 +169,7 @@ fn restore_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn server_info() -> serde_json::Value {
     serde_json::json!({
-        "base_url": BASE_URL.get().cloned().unwrap_or_else(|| "http://127.0.0.1:5005".into()),
+        "base_url": BASE_URL.get().cloned().unwrap_or_else(|| "http://127.0.0.1:3897".into()),
         "admin_api": "/admin",
         "data_api": "/v1",
     })

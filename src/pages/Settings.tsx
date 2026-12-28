@@ -38,7 +38,7 @@ function Toggle({
 
 /**
  * 配置分两层，和技术栈约定一致：
- *  - config.toml      人写，服务启动时读，改动需重启
+ *  - config.toml      自定义，服务启动时读，改动需重启
  *  - /admin/settings  运行时可改，存 SQLite，JSON 格式，立即生效
  */
 export function Settings() {
@@ -137,7 +137,7 @@ export function Settings() {
             <FileCode2 size={16} className="mt-0.5 shrink-0" />
             <div>
               <code className="mono text-[var(--ink)]">config.toml</code>
-              —— 人写的静态配置（监听地址、上游、代理、模型映射、日志、存储、限流），
+              —— 自定义静态配置（监听地址、上游、代理、模型映射、日志、存储、限流），
               服务启动时读取，改完需重启。
             </div>
           </div>

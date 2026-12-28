@@ -84,7 +84,7 @@ const DEFAULT_CONFIG: &str = r#"# WebModelApi 默认配置（首次运行自动�
 # 位置：%APPDATA%\WebModelApi\config.toml
 
 [server]
-bind = "127.0.0.1:5005"
+bind = "127.0.0.1:3897"
 api_prefix = ""
 cors_origins = ["*"]
 

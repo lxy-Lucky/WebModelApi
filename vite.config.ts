@@ -10,8 +10,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      "/admin": { target: "http://127.0.0.1:5005", changeOrigin: true },
-      "/v1": { target: "http://127.0.0.1:5005", changeOrigin: true },
+      "/admin": { target: "http://127.0.0.1:3897", changeOrigin: true },
+      "/v1": { target: "http://127.0.0.1:3897", changeOrigin: true },
     },
   },
   build: {

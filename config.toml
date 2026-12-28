@@ -1,9 +1,9 @@
-# WebModelApi —— 人写配置（TOML）
+# WebModelApi —— 自定义配置（TOML）
 # 运行时覆盖 / API 暴露的设置走 JSON（见 crates/wma-store）
 
 [server]
 # 数据面监听地址（Axum）
-bind = "127.0.0.1:5005"
+bind = "127.0.0.1:3897"
 # API 前缀密码，留空则不加前缀
 api_prefix = ""
 # 允许的跨域来源，"*" 表示不限制
