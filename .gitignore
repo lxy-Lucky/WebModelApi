@@ -1,0 +1,8 @@
+/target
+/node_modules
+/dist
+/data
+/logs
+*.log
+.DS_Store
+sse_dump.txt

@@ -1,0 +1,25 @@
+[package]
+name = "webmodelapi"
+version = "0.1.0"
+edition = "2021"
+description = "WebModelApi desktop shell"
+default-run = "webmodelapi"
+
+[lib]
+name = "webmodelapi_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tokio = { workspace = true }
+axum = { workspace = true }
+wma-server = { path = "../crates/wma-server" }
+wma-core = { path = "../crates/wma-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

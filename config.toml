@@ -1,0 +1,54 @@
+# WebModelApi —— 人写配置（TOML）
+# 运行时覆盖 / API 暴露的设置走 JSON（见 crates/wma-store）
+
+[server]
+# 数据面监听地址（Axum）
+bind = "127.0.0.1:5005"
+# API 前缀密码，留空则不加前缀
+api_prefix = ""
+# 允许的跨域来源，"*" 表示不限制
+cors_origins = ["*"]
+
+[upstream]
+# ChatGPT 网页版地址，支持多个用逗号分隔（随机选一个）
+base_url = "https://chatgpt.com"
+# 出站 HTTP 代理（本机网络直连不通时必填）
+proxy = "http://127.0.0.1:10808"
+# 模拟浏览器 UA
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+# 上游请求超时（秒）
+timeout_secs = 60
+# 出错重试次数（会重新取 sentinel）
+retry_times = 3
+
+[models]
+# 对外暴露的模型名 -> 上游 slug
+# key 是 OpenAI 客户端传入的名字，value 是 /backend-api/f/conversation 的 model
+[models.map]
+"auto" = "auto"
+"gpt-6" = "gpt-6"
+"gpt-6-mini" = "gpt-6-mini"
+"gpt-4o" = "gpt-6"
+"o3-mini" = "gpt-6"
+
+[logging]
+# 滚动日志目录
+dir = "logs"
+# 保留天数
+keep_days = 14
+# 控制台级别：trace/debug/info/warn/error
+console_level = "info"
+# 文件级别
+file_level = "debug"
+
+[storage]
+# SQLite 数据库路径
+db_path = "data/webmodelapi.db"
+
+[limits]
+# 每个账号两次对话之间的最小间隔（秒）
+min_interval_secs = 3
+# 单账号连续失败多少次后冷却
+cooldown_after_failures = 3
+# 冷却时长（秒）
+cooldown_secs = 300
